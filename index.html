@@ -341,9 +341,15 @@
             </div>
             <div class="flex items-center justify-between text-[10px] text-slate-500 px-1">
               <span id="gemini-key-status-badge">Gemini APIキー: 未設定</span>
-              <button type="button" onclick="openAiKeySettingsFromEntry()" class="text-brand-600 font-bold underline">
-                APIキー・モデル設定
-              </button>
+              <div class="flex items-center gap-2.5">
+                <label class="inline-flex items-center gap-1 text-slate-700 font-bold select-none">
+                  <input type="checkbox" id="gemini-high-accuracy-mode" checked class="rounded text-indigo-600">
+                  <span>高精度</span>
+                </label>
+                <button type="button" onclick="openAiKeySettingsFromEntry()" class="text-brand-600 font-bold underline">
+                  APIキー・モデル設定
+                </button>
+              </div>
             </div>
             <div id="ocr-progress-box" class="hidden">
               <div class="flex justify-between text-[10px] text-indigo-700 font-bold mb-1">
@@ -2005,7 +2011,7 @@
       input.type = input.type === 'password' ? 'text' : 'password';
     }
 
-    function saveGeminiApiKey() {
+    async function saveGeminiApiKey() {
       const input = document.getElementById('gemini-api-key-input');
       const val = (input?.value || '').trim();
       if (!val) {
@@ -2017,67 +2023,117 @@
       const customInput = document.getElementById('gemini-custom-model-input');
       let selectedModel = modelSelect ? modelSelect.value : DEFAULT_GEMINI_MODEL;
       if (selectedModel === 'custom') {
-        selectedModel = (customInput?.value || '').trim() || DEFAULT_GEMINI_MODEL;
+        selectedModel = (customInput?.value || '').trim();
+        if (!selectedModel) {
+          showToast('カスタムモデル名を入力してください', 'error');
+          return;
+        }
       }
+
+      const modelLabel = selectedModel === 'auto' ? '自動選択' : selectedModel;
+      const ok = await showConfirm('AI設定の保存', `Gemini APIキーと使用モデル（${modelLabel}）を保存しますか？`);
+      if (!ok) return;
 
       try {
         localStorage.setItem(GEMINI_KEY_STORAGE, val);
         localStorage.setItem(GEMINI_MODEL_STORAGE, selectedModel);
         updateGeminiKeyBadge();
-        showToast(`Gemini AI設定（モデル: ${selectedModel}）を保存しました`);
+        showToast(`Gemini API設定を保存しました (${modelLabel})`);
       } catch (e) {
-        showToast('保存に失敗しました', 'error');
+        showToast('API設定の保存に失敗しました', 'error');
       }
     }
 
-    function clearGeminiApiKey() {
+    async function clearGeminiApiKey() {
+      const ok = await showConfirm('AI設定の削除', '保存されているGemini APIキーおよびモデル設定を削除しますか？');
+      if (!ok) return;
+
       try {
         localStorage.removeItem(GEMINI_KEY_STORAGE);
         localStorage.removeItem(GEMINI_MODEL_STORAGE);
         const input = document.getElementById('gemini-api-key-input');
         if (input) input.value = '';
-        loadGeminiKeyToInput();
+        const modelSelect = document.getElementById('gemini-model-select');
+        if (modelSelect) modelSelect.value = DEFAULT_GEMINI_MODEL;
+        onGeminiModelSelectChange();
         updateGeminiKeyBadge();
-        showToast('Gemini APIキーを削除しました', 'info');
+        showToast('Gemini API設定を削除しました', 'info');
       } catch (e) {
         console.error(e);
       }
     }
 
-    async function callGeminiWithFallback(apiKey, requestBody, onModelAttempt = null, timeoutMs = 20000) {
+    async function callGeminiWithFallback(apiKey, requestBody, onModelAttempt = null, timeoutMs = 45000) {
       const models = getModelsToTry();
       let lastErrorMsg = '';
+      const isFileProtocol = window.location.protocol === 'file:';
+
       for (const modelName of models) {
         if (onModelAttempt) onModelAttempt(modelName);
         const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-        const controller = new AbortController();
-        const timerId = setTimeout(() => controller.abort(), timeoutMs);
-        try {
-          const response = await fetch(endpoint, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(requestBody),
-            signal: controller.signal
-          });
-          clearTimeout(timerId);
-          if (response.ok) {
-            const data = await response.json();
-            return { data, modelUsed: modelName };
-          }
-          const errJson = await response.json().catch(() => ({}));
-          const apiMsg = errJson?.error?.message || `HTTP ${response.status}`;
-          lastErrorMsg = `[${modelName}] HTTP ${response.status}: ${apiMsg}`;
-          if (response.status === 400 && apiMsg.toLowerCase().includes('api key not valid')) {
-            throw new Error(lastErrorMsg);
-          }
-        } catch (err) {
-          clearTimeout(timerId);
-          if (err.name === 'AbortError') {
-            lastErrorMsg = `[${modelName}] タイムアウト（${Math.round(timeoutMs / 1000)}秒以内）: ネットワーク制限またはサーバー応答遅延です`;
-          } else if (err.message && err.message.includes('API key not valid')) {
-            throw err;
+
+        const bodiesToTry = [];
+        const useHighAccuracy = Boolean(document.getElementById('gemini-high-accuracy-mode')?.checked);
+        if (requestBody.generationConfig) {
+          if (!useHighAccuracy) {
+            bodiesToTry.push({
+              ...requestBody,
+              generationConfig: {
+                ...requestBody.generationConfig,
+                thinkingConfig: { thinkingBudget: 0 }
+              }
+            });
           } else {
-            lastErrorMsg = err.message || lastErrorMsg || 'ネットワーク接続エラー（file://制限やCORSの可能性があります）';
+            bodiesToTry.push({
+              ...requestBody,
+              generationConfig: {
+                ...requestBody.generationConfig,
+                thinkingConfig: { thinkingBudget: 512 }
+              }
+            });
+          }
+        }
+        bodiesToTry.push(requestBody);
+
+        for (let attemptIdx = 0; attemptIdx < bodiesToTry.length; attemptIdx++) {
+          const currentBody = bodiesToTry[attemptIdx];
+          const controller = new AbortController();
+          const timerId = setTimeout(() => controller.abort(), timeoutMs);
+          try {
+            const response = await fetch(endpoint, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(currentBody),
+              signal: controller.signal
+            });
+            clearTimeout(timerId);
+            if (response.ok) {
+              const data = await response.json();
+              return { data, modelUsed: modelName };
+            }
+            const errJson = await response.json().catch(() => ({}));
+            const apiMsg = errJson?.error?.message || `HTTP ${response.status}`;
+            lastErrorMsg = `[${modelName}] HTTP ${response.status}: ${apiMsg}`;
+
+            if (response.status === 400 && apiMsg.toLowerCase().includes('api key not valid')) {
+              throw new Error(lastErrorMsg);
+            }
+            if (attemptIdx === 0 && bodiesToTry.length > 1 && apiMsg.toLowerCase().includes('thinking')) {
+              continue;
+            }
+            break;
+          } catch (err) {
+            clearTimeout(timerId);
+            if (err.name === 'AbortError') {
+              lastErrorMsg = `[${modelName}] タイムアウト（${Math.round(timeoutMs / 1000)}秒経過）`;
+              break;
+            } else if (err.message && err.message.includes('API key not valid')) {
+              throw err;
+            } else {
+              const hint = isFileProtocol ? '（※HTMLをfile://で直接開いているためブラウザが通信を制限している可能性があります）' : '';
+              lastErrorMsg = `${err.message || '通信エラー'} ${hint}`.trim();
+              break;
+            }
           }
         }
       }
@@ -2134,7 +2190,7 @@
       for (const maj of appState.categories) {
         for (const med of maj.mediums) {
           for (const min of med.minors) {
-            lines.push(`majorId="${maj.id}" (${maj.name}) > mediumId="${med.id}" (${med.name}) > minorId="${min.id}" (${min.name})`);
+            lines.push(`${maj.id}|${med.id}|${min.id}:${maj.name}>${med.name}>${min.name}`);
           }
         }
       }
@@ -2143,7 +2199,7 @@
 
     async function imageElementToJpegBase64(imgElement) {
       const canvas = document.createElement('canvas');
-      const maxDim = 1800;
+      const maxDim = 1500;
       let w = imgElement.naturalWidth || imgElement.width || 800;
       let h = imgElement.naturalHeight || imgElement.height || 1000;
       if (w > maxDim || h > maxDim) {
@@ -2154,9 +2210,36 @@
       canvas.width = w;
       canvas.height = h;
       const ctx = canvas.getContext('2d');
+      ctx.filter = 'contrast(1.12) brightness(1.03)';
       ctx.drawImage(imgElement, 0, 0, w, h);
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+      ctx.filter = 'none';
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
       return dataUrl.split(',')[1];
+    }
+
+    function buildReceiptAnalysisPrompt(categoryListText) {
+      return `添付レシート画像を注意深く読み取り、購入日・店舗名・支払方法・商品明細を抽出し、以下のJSON形式のみを出力してください（マークダウン装飾や説明文は一切不要）。
+{"date":"YYYY-MM-DD","store":"店舗名","payment":"支払方法","items":[{"name":"商品名","price":整数,"majorId":"ID","mediumId":"ID","minorId":"ID"}]}
+
+【高精度読み取り・検算ルール】
+1. レシートに印字された商品名・単価・数量・値引きを1行ずつ正確に読み取ってください（数字の「0/6/8/9」や「1/7」の誤読に注意）。
+2. 数量×単価（例：「2個 @150」なら 300）で計算し、値引き・割引・クーポン・ポイント利用は必ずマイナス整数（例: -50, -100）として出力してください。
+3. 外税レシートで各商品が税抜表示の場合は、消費税（8%または10%）を加味した実支払額になるよう調整するか、外税行を別明細として含めて、レシートの支払合計金額と明細の合計が大きくズレないように検算してください。
+4. 小計・合計・お預り・お釣り・会員番号・レシートNo.・税率ごとの対象額まとめ行は商品明細から除外してください。
+5. majorId / mediumId / minorId は必ず以下の【分類ID一覧】から最も適切なIDを選んでください。
+
+【分類ID一覧】
+${categoryListText}`;
+    }
+
+    function extractJsonObjectFromText(rawText) {
+      const cleaned = String(rawText || '').replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+      const firstBrace = cleaned.indexOf('{');
+      const lastBrace = cleaned.lastIndexOf('}');
+      if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
+        return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+      }
+      return JSON.parse(cleaned);
     }
 
     function dataUrlToCompressedJpegBase64(dataUrl) {
@@ -2258,10 +2341,11 @@
         }
 
         const categoryListText = buildCategoryHierarchyPromptText();
-        const promptText = `あなたは日本の家計簿アシスタントです。添付された複数枚の画像は、1枚の長いレシートを上から下へ分割撮影したものです（重なり部分がある場合は重複商品を除いて統合してください）。
-全画像を通して購入日・購入先店舗名・支払方法（読み取れる場合）・購入商品リストを漏れなく抽出し、各商品について以下のカテゴリー一覧から最も適切な majorId, mediumId, minorId を選択してください。割引・値引行がある場合はマイナス金額（例: -50）の明細として抽出するか実支払額ベースで整理し、小計・合計・消費税合計欄・お釣りは商品リストに含めないでください。
+        const promptText = `添付の分割レシート画像から重複を除いて統合し、以下のJSON形式のみを出力してください（マークダウン不要）。
+{"date":"YYYY-MM-DD","store":"店舗名","payment":"支払方法","items":[{"name":"商品名","price":整数,"majorId":"ID","mediumId":"ID","minorId":"ID"}]}
+ルール: 値引きはマイナス整数(例:-50)。小計・合計・外税合計・お釣りは除外。IDは下記一覧から選択。
 
-【利用可能なカテゴリー一覧】
+【分類ID一覧】
 ${categoryListText}`;
 
         const { data, modelUsed } = await callGeminiWithFallback(
@@ -2275,41 +2359,19 @@ ${categoryListText}`;
             }],
             generationConfig: {
               responseMimeType: 'application/json',
-              responseSchema: {
-                type: 'OBJECT',
-                properties: {
-                  date: { type: 'STRING' },
-                  store: { type: 'STRING' },
-                  payment: { type: 'STRING' },
-                  items: {
-                    type: 'ARRAY',
-                    items: {
-                      type: 'OBJECT',
-                      properties: {
-                        name: { type: 'STRING' },
-                        price: { type: 'INTEGER' },
-                        majorId: { type: 'STRING' },
-                        mediumId: { type: 'STRING' },
-                        minorId: { type: 'STRING' }
-                      },
-                      required: ['name', 'price', 'majorId', 'mediumId', 'minorId']
-                    }
-                  }
-                },
-                required: ['date', 'store', 'payment', 'items']
-              }
+              temperature: 0.1
             }
           },
           (m) => {
-            statusText.textContent = `分割画像(${imagesToSend.length}枚)をAI解析中 (${m})...`;
+            statusText.textContent = `分割画像(${imagesToSend.length}枚)を高速AI解析中 (${m})...`;
             percentText.textContent = '75%';
             progressBar.style.width = '75%';
           },
-          35000
+          90000
         );
 
         const rawJsonText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-        const parsed = JSON.parse(rawJsonText);
+        const parsed = extractJsonObjectFromText(rawJsonText);
 
         percentText.textContent = '100%';
         progressBar.style.width = '100%';
@@ -2365,12 +2427,7 @@ ${categoryListText}`;
       try {
         const base64Data = await imageElementToJpegBase64(img);
         const categoryListText = buildCategoryHierarchyPromptText();
-
-        const promptText = `あなたは日本の家計簿アシスタントです。添付されたレシート画像を正確に読み取り、購入日・購入先店舗名・支払方法（読み取れる場合）・購入商品リストを抽出してください。
-また、各商品について以下のカテゴリー一覧から最も適切な majorId, mediumId, minorId を選択してください。割引・値引行がある場合はマイナス金額（例: -50）の明細として抽出するか、直前の商品金額から差し引いて実支払額ベースで整理してください。小計・合計・消費税（外税の合計欄）・お釣りは商品リストに含めないでください。
-
-【利用可能なカテゴリー一覧】
-${categoryListText}`;
+        const promptText = buildReceiptAnalysisPrompt(categoryListText);
 
         const { data, modelUsed } = await callGeminiWithFallback(
           apiKey,
@@ -2388,41 +2445,19 @@ ${categoryListText}`;
             }],
             generationConfig: {
               responseMimeType: 'application/json',
-              responseSchema: {
-                type: 'OBJECT',
-                properties: {
-                  date: { type: 'STRING' },
-                  store: { type: 'STRING' },
-                  payment: { type: 'STRING' },
-                  items: {
-                    type: 'ARRAY',
-                    items: {
-                      type: 'OBJECT',
-                      properties: {
-                        name: { type: 'STRING' },
-                        price: { type: 'INTEGER' },
-                        majorId: { type: 'STRING' },
-                        mediumId: { type: 'STRING' },
-                        minorId: { type: 'STRING' }
-                      },
-                      required: ['name', 'price', 'majorId', 'mediumId', 'minorId']
-                    }
-                  }
-                },
-                required: ['date', 'store', 'payment', 'items']
-              }
+              temperature: 0.1
             }
           },
           (m) => {
-            statusText.textContent = `AI解析中 (${m})...`;
+            statusText.textContent = `高速AI解析中 (${m})...`;
             percentText.textContent = '70%';
             progressBar.style.width = '70%';
           },
-          30000
+          90000
         );
 
         const rawJsonText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-        const parsed = JSON.parse(rawJsonText);
+        const parsed = extractJsonObjectFromText(rawJsonText);
 
         percentText.textContent = '100%';
         progressBar.style.width = '100%';
@@ -2436,93 +2471,132 @@ ${categoryListText}`;
           errDetailBox.textContent = `詳細エラー: ${err.message}`;
           errDetailBox.classList.remove('hidden');
         }
-        showToast('Gemini AI解析に失敗しました。下の詳細エラーを確認してください', 'error');
+        showToast('AI解析に失敗しました。エラー詳細を確認してください', 'error');
       } finally {
         aiBtn.disabled = false;
       }
     }
 
     function insertSampleReceiptText() {
-      const today = getTodayDateStr().replace(/-/g, '/');
-      document.getElementById('receipt-raw-text').value = `${today} イオン 駅前店\n国産若鶏もも肉 580\nトマト 298\n食パン 168`;
+      document.getElementById('receipt-raw-text').value = [
+        `${getTodayDateStr().replace(/-/g, '/')} ライフ 駅前店`,
+        '国産若鶏もも肉 648',
+        'トマト 3個 298',
+        'おいしい牛乳 238',
+        '値引き -50',
+        'ボックスティッシュ 5箱 398',
+        '小計 1,532',
+        '合計 1,532',
+        'PayPay支払い'
+      ].join('\n');
     }
 
-    function guessCategoryByItemName(itemName) {
-      const name = itemName.toLowerCase();
+    function guessCategoryByProductName(productName) {
       const rules = [
-        { keywords: ['キャベツ', 'トマト', '野菜', '果物', 'バナナ', 'りんご'], majorId: 'cat_food', mediumId: 'med_groceries', minorId: 'min_veg' },
-        { keywords: ['豚', '鶏', '牛', '肉', '鮭', '刺身', '魚'], majorId: 'cat_food', mediumId: 'med_groceries', minorId: 'min_meat_fish' },
-        { keywords: ['牛乳', '卵', '豆腐', '納豆', 'ヨーグルト'], majorId: 'cat_food', mediumId: 'med_groceries', minorId: 'min_dairy_egg' },
-        { keywords: ['米', 'パン', 'うどん', 'パスタ'], majorId: 'cat_food', mediumId: 'med_groceries', minorId: 'min_staple' },
-        { keywords: ['ティッシュ', 'ペーパー'], majorId: 'cat_daily', mediumId: 'med_consumables', minorId: 'min_paper' },
-        { keywords: ['洗剤', 'シャンプー', '石鹸'], majorId: 'cat_daily', mediumId: 'med_consumables', minorId: 'min_kitchen_bath' }
+        { keywords: ['野菜', 'キャベツ', 'トマト', 'きゅうり', '玉ねぎ', 'りんご', 'バナナ', '果物', 'サラダ'], maj: '食費', med: '食料品', min: '野菜' },
+        { keywords: ['肉', '豚', '牛', '鶏', '魚', '鮭', 'さば', '刺身', 'ハム', 'ソーセージ'], maj: '食費', med: '食料品', min: '肉' },
+        { keywords: ['牛乳', '卵', 'たまご', '豆腐', '納豆', 'ヨーグルト', 'チーズ'], maj: '食費', med: '食料品', min: '乳製品' },
+        { keywords: ['パン', '米', 'おにぎり', 'うどん', 'そば', 'パスタ', '麺'], maj: '食費', med: '食料品', min: '米' },
+        { keywords: ['茶', '水', 'コーヒー', 'ジュース', 'ビール', '酒', '菓子', 'チョコ', 'アイス'], maj: '食費', med: '食料品', min: 'お菓子' },
+        { keywords: ['弁当', '惣菜', '唐揚げ', 'コロッケ', '冷凍'], maj: '食費', med: '食料品', min: '惣菜' },
+        { keywords: ['ランチ', '定食', 'ラーメン', 'カフェ', 'スタバ', 'マック'], maj: '食費', med: '外食', min: 'ランチ' },
+        { keywords: ['洗剤', 'シャンプー', '石鹸', 'スポンジ', '歯磨き'], maj: '日用品', med: '消耗品', min: '洗剤' },
+        { keywords: ['ティッシュ', 'トイレットペーパー', 'キッチンペーパー', 'ゴミ袋'], maj: '日用品', med: '消耗品', min: 'ティッシュ' },
+        { keywords: ['薬', 'マスク', '絆創膏', '病院', 'クリニック'], maj: '医療', med: '病院', min: '処方薬' }
       ];
+
       for (const r of rules) {
-        if (r.keywords.some((kw) => name.includes(kw)) && appState.categories.some((c) => c.id === r.majorId)) {
-          return { majorId: r.majorId, mediumId: r.mediumId, minorId: r.minorId };
+        if (r.keywords.some((kw) => productName.includes(kw))) {
+          const maj = appState.categories.find((c) => c.name.includes(r.maj));
+          if (maj) {
+            const med = maj.mediums.find((m) => m.name.includes(r.med)) || maj.mediums[0];
+            const min = med?.minors.find((n) => n.name.includes(r.min)) || med?.minors[0];
+            return { majorId: maj.id, mediumId: med?.id || '', minorId: min?.id || '' };
+          }
         }
       }
       const defMaj = appState.categories[0];
-      return { majorId: defMaj?.id || '', mediumId: defMaj?.mediums[0]?.id || '', minorId: defMaj?.mediums[0]?.minors[0]?.id || '' };
+      return {
+        majorId: defMaj?.id || '',
+        mediumId: defMaj?.mediums[0]?.id || '',
+        minorId: defMaj?.mediums[0]?.minors[0]?.id || ''
+      };
     }
 
     function parseReceiptTextToForm() {
       const raw = document.getElementById('receipt-raw-text').value || '';
       const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
       if (lines.length === 0) {
-        showToast('テキストを入力してください', 'error');
+        showToast('解析するテキストを入力してください', 'error');
         return;
       }
 
-      const dateMatch = raw.match(/(20\d{2})[\/\-年](\d{1,2})[\/\-月](\d{1,2})/);
+      const fullText = lines.join('\n');
+      const dateMatch = fullText.match(/(20\d{2})[\/\-\.年](\d{1,2})[\/\-\.月](\d{1,2})/);
       if (dateMatch) {
         const parsedDate = `${dateMatch[1]}-${String(dateMatch[2]).padStart(2, '0')}-${String(dateMatch[3]).padStart(2, '0')}`;
         if (sanitizeDate(parsedDate)) document.getElementById('form-date').value = parsedDate;
       }
 
-      const knownStore = appState.stores.find((s) => raw.includes(s));
-      if (knownStore) document.getElementById('form-store').value = knownStore;
-      else if (lines[0] && !/\d{3,}/.test(lines[0])) document.getElementById('form-store').value = lines[0].slice(0, 40);
-
-      const parsedItems = [];
-      const skipWords = ['合計', '小計', '消費税', '外税', '内税', 'お預り', 'お釣り', 'ポイント'];
-      for (const line of lines) {
-        if (skipWords.some((w) => line.includes(w))) continue;
-        if (/^\d{4}[\/\-年]\d{1,2}[\/\-月]\d{1,2}日?$/.test(line)) continue;
-        const priceMatch = line.match(/([\-−▲△]?)\s*[¥￥]?\s*([\d,]{1,8})\s*円?\s*$/);
-        if (!priceMatch) continue;
-        const isMinus = Boolean(priceMatch[1]);
-        const absPrice = Number(priceMatch[2].replace(/,/g, ''));
-        if (!Number.isFinite(absPrice) || absPrice <= 0) continue;
-        const price = isMinus ? -absPrice : absPrice;
-        const namePart = line.slice(0, priceMatch.index).replace(/[¥￥]/g, '').trim();
-        if (!namePart) continue;
-        const cats = guessCategoryByItemName(namePart);
-        parsedItems.push({ name: namePart, price, ...cats });
+      const matchedStore = appState.stores.find((s) => fullText.includes(s));
+      if (matchedStore) {
+        document.getElementById('form-store').value = matchedStore;
+      } else {
+        const firstNonNumLine = lines.find((l) => !/\d{3,}/.test(l) && l.length >= 2 && l.length <= 24);
+        if (firstNonNumLine) document.getElementById('form-store').value = sanitizeText(firstNonNumLine, 60);
       }
 
-      if (parsedItems.length === 0) {
-        showToast('商品名と金額を抽出できませんでした', 'error');
+      const matchedPay = appState.payments.find((p) => fullText.includes(p.split(' ')[0]));
+      if (matchedPay) document.getElementById('form-payment').value = matchedPay;
+
+      const ignoreWords = ['小計', '合計', 'お預', 'お釣', '釣銭', '外税', '内税', '消費税', '対象', 'クレジット', '現金', 'PayPay', 'ポイント', '領収', 'TEL', '電話', 'No.'];
+      const extractedItems = [];
+
+      for (const line of lines) {
+        if (ignoreWords.some((w) => line.includes(w))) continue;
+        const m = line.match(/^(.+?)\s+[¥￥]?\s*([\-▲△]?\s*\d{1,3}(?:,\d{3})*|\d+)\s*円?\s*[*※軽]?$/);
+        if (m) {
+          const itemName = sanitizeText(m[1].replace(/[*※軽]$/, '').trim(), 80);
+          const rawNumStr = m[2].replace(/[,円\s]/g, '').replace(/^[▲△]/, '-');
+          const price = Number(rawNumStr);
+          if (itemName && Number.isFinite(price) && price !== 0 && Math.abs(price) < 1000000) {
+            const cat = guessCategoryByProductName(itemName);
+            extractedItems.push({ name: itemName, price, ...cat });
+          }
+        }
+      }
+
+      if (extractedItems.length === 0) {
+        showToast('商品行と金額を自動抽出できませんでした。手動で入力してください', 'error');
         return;
       }
 
       const container = document.getElementById('item-rows-container');
       container.innerHTML = '';
-      for (const itm of parsedItems) addItemRow(itm);
-      showToast(`${parsedItems.length}点の明細を反映しました`);
+      for (const itm of extractedItems) addItemRow(itm);
+      showToast(`${extractedItems.length}点の商品を抽出してフォームに反映しました`);
     }
 
     // =========================================================================
-    // 6. マスタ管理画面 & ホーム画面ショートカットアイコン生成
+    // 6. マスタ管理 & ホーム画面アイコン設定
     // =========================================================================
     function switchMasterTab(tab) {
-      for (const t of ['categories', 'stores', 'payments', 'ai', 'icon']) {
-        document.getElementById(`master-pane-${t}`).classList.toggle('hidden', t !== tab);
-        document.getElementById(`m-tab-${t}`).classList.toggle('tab-pill-active', t === tab);
+      const tabs = ['categories', 'stores', 'payments', 'ai', 'icon'];
+      for (const t of tabs) {
+        const btn = document.getElementById(`m-tab-${t}`);
+        const pane = document.getElementById(`master-pane-${t}`);
+        if (t === tab) {
+          btn.classList.add('tab-pill-active');
+          btn.classList.remove('text-slate-600');
+          pane.classList.remove('hidden');
+        } else {
+          btn.classList.remove('tab-pill-active');
+          btn.classList.add('text-slate-600');
+          pane.classList.add('hidden');
+        }
       }
-      if (tab === 'ai') {
-        loadGeminiKeyToInput();
-      }
+      if (tab === 'ai') loadGeminiKeyToInput();
+      if (tab === 'icon') refreshIconSettingsPreview();
     }
 
     function renderAllMasterViews() {
@@ -2536,6 +2610,7 @@ ${categoryListText}`;
         selectedMasterMajorId = appState.categories[0]?.id || '';
       }
       const currentMajor = appState.categories.find((c) => c.id === selectedMasterMajorId);
+
       if (currentMajor && !currentMajor.mediums.some((m) => m.id === selectedMasterMediumId)) {
         selectedMasterMediumId = currentMajor.mediums[0]?.id || '';
       }
@@ -2544,44 +2619,50 @@ ${categoryListText}`;
       document.getElementById('selected-major-label').textContent = currentMajor ? `(${currentMajor.name})` : '';
       document.getElementById('selected-medium-label').textContent = currentMedium ? `(${currentMedium.name})` : '';
 
-      document.getElementById('master-major-list').innerHTML = appState.categories.map((c) => {
+      const majList = document.getElementById('master-major-list');
+      majList.innerHTML = appState.categories.map((c) => {
         const active = c.id === selectedMasterMajorId;
         return `
-          <div class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs ${active ? 'bg-brand-50 text-brand-700 font-bold border border-brand-200' : 'bg-slate-50 text-slate-700'}" data-action="select-master-major" data-id="${escapeAttr(c.id)}">
+          <div class="flex items-center justify-between gap-1 px-3 py-2 rounded-xl text-xs ${active ? 'bg-brand-50 text-brand-700 font-bold border border-brand-200' : 'bg-slate-50 text-slate-700'}" data-action="select-master-major" data-id="${escapeAttr(c.id)}">
             <span class="truncate flex-1">${escapeHtml(c.name)}</span>
-            <div class="flex items-center gap-2 shrink-0" onclick="event.stopPropagation()">
-              <button type="button" data-action="rename-major" data-id="${escapeAttr(c.id)}" class="p-1.5 text-slate-500"><i class="fa-solid fa-pen"></i></button>
-              <button type="button" data-action="delete-major" data-id="${escapeAttr(c.id)}" class="p-1.5 text-rose-500"><i class="fa-solid fa-trash"></i></button>
+            <div class="flex items-center gap-1.5 shrink-0" onclick="event.stopPropagation()">
+              <button type="button" data-action="rename-major" data-id="${escapeAttr(c.id)}" class="p-1.5 text-slate-500"><i class="fa-solid fa-pen text-[11px]"></i></button>
+              <button type="button" data-action="delete-major" data-id="${escapeAttr(c.id)}" class="p-1.5 text-rose-500"><i class="fa-solid fa-trash text-[11px]"></i></button>
             </div>
           </div>`;
       }).join('');
 
-      document.getElementById('master-medium-list').innerHTML = currentMajor ? currentMajor.mediums.map((m) => {
+      const medList = document.getElementById('master-medium-list');
+      medList.innerHTML = currentMajor ? currentMajor.mediums.map((m) => {
         const active = m.id === selectedMasterMediumId;
         return `
-          <div class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs ${active ? 'bg-brand-50 text-brand-700 font-bold border border-brand-200' : 'bg-slate-50 text-slate-700'}" data-action="select-master-medium" data-id="${escapeAttr(m.id)}">
+          <div class="flex items-center justify-between gap-1 px-3 py-2 rounded-xl text-xs ${active ? 'bg-brand-50 text-brand-700 font-bold border border-brand-200' : 'bg-slate-50 text-slate-700'}" data-action="select-master-medium" data-id="${escapeAttr(m.id)}">
             <span class="truncate flex-1">${escapeHtml(m.name)}</span>
-            <div class="flex items-center gap-2 shrink-0" onclick="event.stopPropagation()">
-              <button type="button" data-action="rename-medium" data-id="${escapeAttr(m.id)}" class="p-1.5 text-slate-500"><i class="fa-solid fa-pen"></i></button>
-              <button type="button" data-action="delete-medium" data-id="${escapeAttr(m.id)}" class="p-1.5 text-rose-500"><i class="fa-solid fa-trash"></i></button>
+            <div class="flex items-center gap-1.5 shrink-0" onclick="event.stopPropagation()">
+              <button type="button" data-action="rename-medium" data-id="${escapeAttr(m.id)}" class="p-1.5 text-slate-500"><i class="fa-solid fa-pen text-[11px]"></i></button>
+              <button type="button" data-action="delete-medium" data-id="${escapeAttr(m.id)}" class="p-1.5 text-rose-500"><i class="fa-solid fa-trash text-[11px]"></i></button>
             </div>
           </div>`;
       }).join('') : '';
 
-      document.getElementById('master-minor-list').innerHTML = currentMedium ? currentMedium.minors.map((n) => `
-        <div class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs bg-slate-50 text-slate-700">
+      const minList = document.getElementById('master-minor-list');
+      minList.innerHTML = currentMedium ? currentMedium.minors.map((n) => `
+        <div class="flex items-center justify-between gap-1 px-3 py-2 rounded-xl text-xs bg-slate-50 text-slate-700">
           <span class="truncate flex-1">${escapeHtml(n.name)}</span>
-          <div class="flex items-center gap-2 shrink-0">
-            <button type="button" data-action="rename-minor" data-id="${escapeAttr(n.id)}" class="p-1.5 text-slate-500"><i class="fa-solid fa-pen"></i></button>
-            <button type="button" data-action="delete-minor" data-id="${escapeAttr(n.id)}" class="p-1.5 text-rose-500"><i class="fa-solid fa-trash"></i></button>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <button type="button" data-action="rename-minor" data-id="${escapeAttr(n.id)}" class="p-1.5 text-slate-500"><i class="fa-solid fa-pen text-[11px]"></i></button>
+            <button type="button" data-action="delete-minor" data-id="${escapeAttr(n.id)}" class="p-1.5 text-rose-500"><i class="fa-solid fa-trash text-[11px]"></i></button>
           </div>
         </div>`).join('') : '';
     }
 
-    function addMajorCategory() {
+    async function addMajorCategory() {
       const input = document.getElementById('new-major-name');
       const name = sanitizeText(input.value, 50);
       if (!name) return;
+      const ok = await showConfirm('大分類の追加', `大分類「${name}」を追加しますか？`);
+      if (!ok) return;
+
       const newMaj = { id: uid('cat'), name, mediums: [{ id: uid('med'), name: '一般', minors: [{ id: uid('min'), name: 'その他' }] }] };
       appState.categories.push(newMaj);
       selectedMasterMajorId = newMaj.id;
@@ -2592,12 +2673,15 @@ ${categoryListText}`;
       showToast(`大分類「${name}」を追加しました`);
     }
 
-    function addMediumCategory() {
+    async function addMediumCategory() {
       const currentMajor = appState.categories.find((c) => c.id === selectedMasterMajorId);
       if (!currentMajor) return;
       const input = document.getElementById('new-medium-name');
       const name = sanitizeText(input.value, 50);
       if (!name) return;
+      const ok = await showConfirm('中分類の追加', `大分類「${currentMajor.name}」に中分類「${name}」を追加しますか？`);
+      if (!ok) return;
+
       const newMed = { id: uid('med'), name, minors: [{ id: uid('min'), name: 'その他' }] };
       currentMajor.mediums.push(newMed);
       selectedMasterMediumId = newMed.id;
@@ -2607,13 +2691,16 @@ ${categoryListText}`;
       showToast(`中分類「${name}」を追加しました`);
     }
 
-    function addMinorCategory() {
+    async function addMinorCategory() {
       const currentMajor = appState.categories.find((c) => c.id === selectedMasterMajorId);
       const currentMedium = currentMajor?.mediums.find((m) => m.id === selectedMasterMediumId);
       if (!currentMedium) return;
       const input = document.getElementById('new-minor-name');
       const name = sanitizeText(input.value, 50);
       if (!name) return;
+      const ok = await showConfirm('小分類の追加', `中分類「${currentMedium.name}」に小分類「${name}」を追加しますか？`);
+      if (!ok) return;
+
       currentMedium.minors.push({ id: uid('min'), name });
       input.value = '';
       saveAppState();
@@ -2621,170 +2708,285 @@ ${categoryListText}`;
       showToast(`小分類「${name}」を追加しました`);
     }
 
+    async function renameCategoryNode(level, id) {
+      if (level === 'major') {
+        const maj = appState.categories.find((c) => c.id === id);
+        if (!maj) return;
+        const next = await showPrompt('大分類の名称変更', maj.name);
+        if (next && next !== maj.name) {
+          const ok = await showConfirm('大分類の変更', `大分類「${maj.name}」を「${next}」に変更しますか？`);
+          if (!ok) return;
+          maj.name = sanitizeText(next, 50, maj.name);
+          saveAppState();
+          renderMasterCategories();
+          showToast('大分類名を変更しました');
+        }
+      } else if (level === 'medium') {
+        const maj = appState.categories.find((c) => c.id === selectedMasterMajorId);
+        const med = maj?.mediums.find((m) => m.id === id);
+        if (!med) return;
+        const next = await showPrompt('中分類の名称変更', med.name);
+        if (next && next !== med.name) {
+          const ok = await showConfirm('中分類の変更', `中分類「${med.name}」を「${next}」に変更しますか？`);
+          if (!ok) return;
+          med.name = sanitizeText(next, 50, med.name);
+          saveAppState();
+          renderMasterCategories();
+          showToast('中分類名を変更しました');
+        }
+      } else if (level === 'minor') {
+        const maj = appState.categories.find((c) => c.id === selectedMasterMajorId);
+        const med = maj?.mediums.find((m) => m.id === selectedMasterMediumId);
+        const min = med?.minors.find((n) => n.id === id);
+        if (!min) return;
+        const next = await showPrompt('小分類の名称変更', min.name);
+        if (next && next !== min.name) {
+          const ok = await showConfirm('小分類の変更', `小分類「${min.name}」を「${next}」に変更しますか？`);
+          if (!ok) return;
+          min.name = sanitizeText(next, 50, min.name);
+          saveAppState();
+          renderMasterCategories();
+          showToast('小分類名を変更しました');
+        }
+      }
+    }
+
+    async function deleteCategoryNode(level, id) {
+      if (level === 'major') {
+        if (appState.categories.length <= 1) {
+          showToast('大分類は最低1つ必要です', 'error');
+          return;
+        }
+        const target = appState.categories.find((c) => c.id === id);
+        const ok = await showConfirm('大分類の削除', `大分類「${target?.name || ''}」を削除しますか？`);
+        if (!ok) return;
+        appState.categories = appState.categories.filter((c) => c.id !== id);
+      } else if (level === 'medium') {
+        const maj = appState.categories.find((c) => c.id === selectedMasterMajorId);
+        if (!maj || maj.mediums.length <= 1) {
+          showToast('中分類は最低1つ必要です', 'error');
+          return;
+        }
+        const target = maj.mediums.find((m) => m.id === id);
+        const ok = await showConfirm('中分類の削除', `中分類「${target?.name || ''}」を削除しますか？`);
+        if (!ok) return;
+        maj.mediums = maj.mediums.filter((m) => m.id !== id);
+      } else if (level === 'minor') {
+        const maj = appState.categories.find((c) => c.id === selectedMasterMajorId);
+        const med = maj?.mediums.find((m) => m.id === selectedMasterMediumId);
+        if (!med || med.minors.length <= 1) {
+          showToast('小分類は最低1つ必要です', 'error');
+          return;
+        }
+        const target = med.minors.find((n) => n.id === id);
+        const ok = await showConfirm('小分類の削除', `小分類「${target?.name || ''}」を削除しますか？`);
+        if (!ok) return;
+        med.minors = med.minors.filter((n) => n.id !== id);
+      }
+      saveAppState();
+      renderMasterCategories();
+      showToast('分類を削除しました');
+    }
+
     function renderMasterStores() {
-      document.getElementById('master-store-list').innerHTML = appState.stores.map((s, idx) => `
-        <div class="py-2.5 flex items-center justify-between text-xs">
+      const list = document.getElementById('master-store-list');
+      list.innerHTML = appState.stores.map((s, idx) => `
+        <div class="flex items-center justify-between py-2.5 text-xs">
           <span class="font-medium text-slate-800">${escapeHtml(s)}</span>
           <div class="flex items-center gap-2">
-            <button type="button" data-action="rename-store" data-idx="${idx}" class="p-1.5 text-slate-500"><i class="fa-solid fa-pen"></i></button>
-            <button type="button" data-action="delete-store" data-idx="${idx}" class="p-1.5 text-rose-500"><i class="fa-solid fa-trash-can"></i></button>
+            <button type="button" data-action="rename-store" data-idx="${idx}" class="px-2 py-1 text-slate-600 bg-slate-100 rounded-lg">変更</button>
+            <button type="button" data-action="delete-store" data-idx="${idx}" class="px-2 py-1 text-rose-600 bg-rose-50 rounded-lg">削除</button>
           </div>
         </div>`).join('');
     }
 
-    function addStoreMaster() {
+    async function addStoreMaster() {
       const input = document.getElementById('new-store-name');
-      const name = sanitizeText(input.value, 80);
-      if (!name) return;
-      if (!appState.stores.includes(name)) appState.stores.unshift(name);
+      const name = sanitizeText(input.value, 60);
+      if (!name || appState.stores.includes(name)) return;
+      const ok = await showConfirm('購入先の追加', `購入先（店舗）「${name}」を追加しますか？`);
+      if (!ok) return;
+
+      appState.stores.unshift(name);
       input.value = '';
       saveAppState();
       syncFormMasterOptions();
       renderMasterStores();
-      showToast(`購入先「${name}」を追加しました`);
+      showToast('店舗を追加しました');
     }
 
     function renderMasterPayments() {
-      document.getElementById('master-payment-list').innerHTML = appState.payments.map((p, idx) => `
-        <div class="py-2.5 flex items-center justify-between text-xs">
+      const list = document.getElementById('master-payment-list');
+      list.innerHTML = appState.payments.map((p, idx) => `
+        <div class="flex items-center justify-between py-2.5 text-xs">
           <span class="font-medium text-slate-800">${escapeHtml(p)}</span>
           <div class="flex items-center gap-2">
-            <button type="button" data-action="rename-payment" data-idx="${idx}" class="p-1.5 text-slate-500"><i class="fa-solid fa-pen"></i></button>
-            <button type="button" data-action="delete-payment" data-idx="${idx}" class="p-1.5 text-rose-500"><i class="fa-solid fa-trash-can"></i></button>
+            <button type="button" data-action="rename-payment" data-idx="${idx}" class="px-2 py-1 text-slate-600 bg-slate-100 rounded-lg">変更</button>
+            <button type="button" data-action="delete-payment" data-idx="${idx}" class="px-2 py-1 text-rose-600 bg-rose-50 rounded-lg">削除</button>
           </div>
         </div>`).join('');
     }
 
-    function addPaymentMaster() {
+    async function addPaymentMaster() {
       const input = document.getElementById('new-payment-name');
-      const name = sanitizeText(input.value, 60);
-      if (!name) return;
-      if (!appState.payments.includes(name)) appState.payments.push(name);
+      const name = sanitizeText(input.value, 50);
+      if (!name || appState.payments.includes(name)) return;
+      const ok = await showConfirm('支払方法の追加', `支払方法「${name}」を追加しますか？`);
+      if (!ok) return;
+
+      appState.payments.push(name);
       input.value = '';
       saveAppState();
       syncFormMasterOptions();
       renderMasterPayments();
-      showToast(`支払方法「${name}」を追加しました`);
+      showToast('支払方法を追加しました');
     }
 
     async function quickAddMaster(type) {
-      const label = type === 'stores' ? '新しい購入先（店舗名）' : '新しい支払方法';
-      const val = await showPrompt(label, '');
-      const sanitized = sanitizeText(val || '', 60);
-      if (!sanitized) return;
       if (type === 'stores') {
-        if (!appState.stores.includes(sanitized)) appState.stores.unshift(sanitized);
-        saveAppState();
-        syncFormMasterOptions();
-        document.getElementById('form-store').value = sanitized;
-      } else {
-        if (!appState.payments.includes(sanitized)) appState.payments.push(sanitized);
-        saveAppState();
-        syncFormMasterOptions();
-        document.getElementById('form-payment').value = sanitized;
+        const name = await showPrompt('新しい購入先（店舗名）を追加');
+        if (name) {
+          const clean = sanitizeText(name, 60);
+          if (!clean) return;
+          const ok = await showConfirm('購入先の追加', `購入先「${clean}」を追加しますか？`);
+          if (!ok) return;
+          if (!appState.stores.includes(clean)) appState.stores.unshift(clean);
+          saveAppState();
+          syncFormMasterOptions();
+          document.getElementById('form-store').value = clean;
+          showToast('店舗を追加しました');
+        }
+      } else if (type === 'payments') {
+        const name = await showPrompt('新しい支払方法を追加');
+        if (name) {
+          const clean = sanitizeText(name, 50);
+          if (!clean) return;
+          const ok = await showConfirm('支払方法の追加', `支払方法「${clean}」を追加しますか？`);
+          if (!ok) return;
+          if (!appState.payments.includes(clean)) appState.payments.push(clean);
+          saveAppState();
+          syncFormMasterOptions();
+          document.getElementById('form-payment').value = clean;
+          showToast('支払方法を追加しました');
+        }
       }
-      showToast(`「${sanitized}」を追加しました`);
     }
 
-    // カスタムアイコン生成・適用
-    let currentIconConfig = { bg: '#2563eb', emoji: '👛', customDataUrl: '' };
+    // =========================================================================
+    // 7. ホーム画面アイコン生成 & 適用
+    // =========================================================================
+    let iconConfig = loadIconConfig();
 
     function loadIconConfig() {
       try {
         const raw = localStorage.getItem(ICON_STORAGE_KEY);
         if (raw) {
           const parsed = JSON.parse(raw);
-          if (parsed && typeof parsed === 'object') {
-            currentIconConfig = { ...currentIconConfig, ...parsed };
-          }
+          if (parsed && typeof parsed === 'object') return parsed;
         }
-      } catch (e) {
-        console.error(e);
-      }
+      } catch (e) {}
+      return { mode: 'preset', bg: '#2563eb', emoji: '👛', customDataUrl: '' };
     }
 
     function saveIconConfig() {
       try {
-        localStorage.setItem(ICON_STORAGE_KEY, JSON.stringify(currentIconConfig));
-      } catch (e) {
-        console.error(e);
-      }
+        localStorage.setItem(ICON_STORAGE_KEY, JSON.stringify(iconConfig));
+      } catch (e) {}
     }
 
-    function generatePresetIconDataUrl(bg, emoji) {
+    function generateAppIconPngDataUrl(size = 180) {
+      if (iconConfig.mode === 'custom' && iconConfig.customDataUrl) {
+        return iconConfig.customDataUrl;
+      }
       const canvas = document.createElement('canvas');
-      canvas.width = 512;
-      canvas.height = 512;
+      canvas.width = size;
+      canvas.height = size;
       const ctx = canvas.getContext('2d');
 
-      const grad = ctx.createLinearGradient(0, 0, 512, 512);
-      grad.addColorStop(0, bg);
-      grad.addColorStop(1, '#0f172a');
+      const grad = ctx.createLinearGradient(0, 0, size, size);
+      grad.addColorStop(0, iconConfig.bg || '#2563eb');
+      grad.addColorStop(1, '#1e293b');
       ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, 512, 512);
+      ctx.fillRect(0, 0, size, size);
 
-      ctx.font = '250px sans-serif';
+      ctx.fillStyle = 'rgba(255,255,255,0.14)';
+      ctx.beginPath();
+      ctx.arc(size * 0.5, size * 0.46, size * 0.34, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.font = `${Math.round(size * 0.46)}px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(emoji, 256, 270);
+      ctx.fillText(iconConfig.emoji || '👛', size * 0.5, size * 0.49);
+
       return canvas.toDataURL('image/png');
     }
 
-    function applyAppIcon(dataUrl) {
-      const appleLink = document.getElementById('apple-touch-icon-link');
-      const favLink = document.getElementById('favicon-link');
+    function applyAppIconToDocument() {
+      const icon180 = generateAppIconPngDataUrl(180);
+      const icon512 = generateAppIconPngDataUrl(512);
+
       const headerImg = document.getElementById('header-app-icon-img');
-      const settingsImg = document.getElementById('icon-settings-preview');
+      if (headerImg) headerImg.src = icon180;
+
+      const previewImg = document.getElementById('icon-settings-preview');
+      if (previewImg) previewImg.src = icon180;
+
+      const appleLink = document.getElementById('apple-touch-icon-link');
+      if (appleLink) appleLink.href = icon180;
+
+      const favLink = document.getElementById('favicon-link');
+      if (favLink) favLink.href = icon180;
+
+      const manifestObj = {
+        name: 'スマート家計簿 Pro Mobile',
+        short_name: 'スマート家計簿',
+        start_url: '.',
+        display: 'standalone',
+        background_color: '#f1f5f9',
+        theme_color: iconConfig.bg || '#2563eb',
+        icons: [
+          { src: icon180, sizes: '180x180', type: 'image/png' },
+          { src: icon512, sizes: '512x512', type: 'image/png' }
+        ]
+      };
+      const manifestBlob = new Blob([JSON.stringify(manifestObj)], { type: 'application/manifest+json' });
+      const manifestUrl = URL.createObjectURL(manifestBlob);
       const manifestLink = document.getElementById('web-manifest-link');
-
-      if (appleLink) appleLink.href = dataUrl;
-      if (favLink) favLink.href = dataUrl;
-      if (headerImg) headerImg.src = dataUrl;
-      if (settingsImg) settingsImg.src = dataUrl;
-
-      if (manifestLink) {
-        const manifest = {
-          name: 'スマート家計簿 Pro Mobile',
-          short_name: 'スマート家計簿',
-          start_url: '.',
-          display: 'standalone',
-          background_color: '#f1f5f9',
-          theme_color: currentIconConfig.bg || '#2563eb',
-          icons: [{ src: dataUrl, sizes: '512x512', type: 'image/png' }]
-        };
-        const blob = new Blob([JSON.stringify(manifest)], { type: 'application/manifest+json' });
-        manifestLink.href = URL.createObjectURL(blob);
-      }
+      if (manifestLink) manifestLink.href = manifestUrl;
     }
 
-    function updatePresetAppIcon(partial) {
-      currentIconConfig = { ...currentIconConfig, ...partial, customDataUrl: '' };
+    function refreshIconSettingsPreview() {
+      const previewImg = document.getElementById('icon-settings-preview');
+      if (previewImg) previewImg.src = generateAppIconPngDataUrl(180);
+    }
+
+    function updatePresetAppIcon(patch) {
+      iconConfig = { ...iconConfig, mode: 'preset', ...patch };
       saveIconConfig();
-      const url = generatePresetIconDataUrl(currentIconConfig.bg, currentIconConfig.emoji);
-      applyAppIcon(url);
-      showToast('ホーム画面アイコンのデザインを更新しました');
+      applyAppIconToDocument();
+      showToast('ショートカットアイコンを更新しました');
     }
 
     function handleCustomAppIconUpload(event) {
       const file = event.target.files?.[0];
-      if (!file || !file.type.startsWith('image/')) return;
+      if (!file) return;
       const reader = new FileReader();
       reader.onload = () => {
         const img = new Image();
         img.onload = () => {
           const canvas = document.createElement('canvas');
-          canvas.width = 512;
-          canvas.height = 512;
+          canvas.width = 256;
+          canvas.height = 256;
           const ctx = canvas.getContext('2d');
           const minSide = Math.min(img.width, img.height);
           const sx = (img.width - minSide) / 2;
           const sy = (img.height - minSide) / 2;
-          ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, 512, 512);
-          const pngUrl = canvas.toDataURL('image/png');
-          currentIconConfig.customDataUrl = pngUrl;
+          ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, 256, 256);
+          iconConfig = { ...iconConfig, mode: 'custom', customDataUrl: canvas.toDataURL('image/png') };
           saveIconConfig();
-          applyAppIcon(pngUrl);
-          showToast('カスタム画像をアイコンに設定しました');
+          applyAppIconToDocument();
+          showToast('選択した画像をアイコンに設定しました');
         };
         img.src = reader.result;
       };
@@ -2792,10 +2994,36 @@ ${categoryListText}`;
     }
 
     // =========================================================================
-    // 7. CSV / JSON 入出力・メニュー開閉・イベント委譲
+    // 8. データ入出力（CSV / JSON / 初期化） & イベント委譲
     // =========================================================================
-    function downloadFile(content, filename, mimeType) {
-      const blob = new Blob([content], { type: mimeType });
+    function toggleDataMenu(event) {
+      if (event) event.stopPropagation();
+      document.getElementById('data-menu-dropdown')?.classList.toggle('hidden');
+    }
+
+    function closeDataMenu() {
+      document.getElementById('data-menu-dropdown')?.classList.add('hidden');
+    }
+
+    function exportCSV() {
+      const rows = [['レシートID', '購入日', '購入先', '支払方法', '商品名', '金額', '大分類', '中分類', '小分類', 'メモ']];
+      for (const rec of appState.receipts) {
+        for (const itm of rec.items || []) {
+          const names = findCategoryNames(itm.majorId, itm.mediumId, itm.minorId);
+          rows.push([rec.id, rec.date, rec.store, rec.payment, itm.name, String(itm.price), names.majorName, names.mediumName, names.minorName, rec.memo || '']);
+        }
+      }
+      const csvContent = '\uFEFF' + rows.map((r) => r.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(',')).join('\r\n');
+      downloadBlob(new Blob([csvContent], { type: 'text/csv;charset=utf-8;' }), `kakeibo_${currentMonth}.csv`);
+      showToast('CSVを出力しました');
+    }
+
+    function exportJSON() {
+      downloadBlob(new Blob([JSON.stringify(appState, null, 2)], { type: 'application/json' }), `kakeibo_backup_${getTodayDateStr()}.json`);
+      showToast('JSONバックアップを保存しました');
+    }
+
+    function downloadBlob(blob, filename) {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -2806,58 +3034,33 @@ ${categoryListText}`;
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
 
-    function csvCell(val) {
-      return `"${String(val ?? '').replace(/"/g, '""')}"`;
-    }
-
-    function exportCSV() {
-      const headers = ['購入日', '購入先', '支払方法', '商品名', '大分類', '中分類', '小分類', '金額', 'メモ'];
-      const rows = [headers.map(csvCell).join(',')];
-      const sorted = [...appState.receipts].sort((a, b) => a.date.localeCompare(b.date));
-      for (const rec of sorted) {
-        for (const itm of rec.items || []) {
-          const names = findCategoryNames(itm.majorId, itm.mediumId, itm.minorId);
-          rows.push([rec.date, rec.store, rec.payment, itm.name, names.majorName, names.mediumName, names.minorName, itm.price, rec.memo || ''].map(csvCell).join(','));
-        }
-      }
-      downloadFile('\uFEFF' + rows.join('\r\n'), `kakeibo_${getTodayDateStr()}.csv`, 'text/csv;charset=utf-8;');
-      showToast('CSVを出力しました');
-    }
-
-    function exportJSON() {
-      downloadFile(JSON.stringify(appState, null, 2), `kakeibo_backup_${getTodayDateStr()}.json`, 'application/json');
-      showToast('バックアップ(JSON)を保存しました');
-    }
-
-    function importJSON(event) {
+    async function importJSON(event) {
       const file = event.target.files?.[0];
       if (!file) return;
-      const reader = new FileReader();
-      reader.onload = async () => {
-        try {
-          const sanitized = sanitizeAppState(JSON.parse(reader.result));
-          const ok = await showConfirm('バックアップ復元', `レシート ${sanitized.receipts.length}件で上書き復元しますか？`);
-          if (!ok) return;
-          appState = sanitized;
-          saveAppState();
-          syncFormMasterOptions();
-          resetReceiptForm();
-          refreshDashboard();
-          showToast('データを復元しました');
-        } catch (e) {
-          showToast('JSONファイルの形式が正しくありません', 'error');
-        } finally {
-          event.target.value = '';
-        }
-      };
-      reader.readAsText(file);
+      try {
+        const parsed = JSON.parse(await file.text());
+        const ok = await showConfirm('バックアップの復元', '現在のデータをバックアップファイルで上書きしますか？');
+        if (!ok) return;
+        appState = sanitizeAppState(parsed);
+        saveAppState();
+        syncFormMasterOptions();
+        resetReceiptForm();
+        refreshDashboard();
+        showToast('バックアップを復元しました');
+      } catch (e) {
+        showToast('不正なJSONファイルです', 'error');
+      } finally {
+        event.target.value = '';
+      }
     }
 
     async function resetToSampleData() {
-      const ok = await showConfirm('サンプルデータ再投入', '現在のデータをサンプルデータで初期化しますか？');
+      const ok = await showConfirm('サンプルデータ再投入', '現在のデータを初期サンプルデータに置き換えますか？');
       if (!ok) return;
       appState = createDefaultData();
       saveAppState();
+      currentMonth = getTodayMonthStr();
+      document.getElementById('current-month-picker').value = currentMonth;
       syncFormMasterOptions();
       resetReceiptForm();
       refreshDashboard();
@@ -2865,158 +3068,117 @@ ${categoryListText}`;
     }
 
     async function clearAllData() {
-      const ok = await showConfirm('全データ初期化', '登録済みの購入履歴をすべて削除しますか？');
+      const ok = await showConfirm('全データの初期化', 'すべての購入履歴を削除しますか？（分類・店舗マスタは保持されます）');
       if (!ok) return;
       appState.receipts = [];
       saveAppState();
       resetReceiptForm();
       refreshDashboard();
-      showToast('履歴を初期化しました');
-    }
-
-    function toggleDataMenu(event) {
-      if (event) event.stopPropagation();
-      document.getElementById('data-menu-dropdown')?.classList.toggle('hidden');
-    }
-
-    function closeDataMenu() {
-      document.getElementById('data-menu-dropdown')?.classList.add('hidden');
+      showToast('購入履歴を初期化しました');
     }
 
     document.addEventListener('click', async (e) => {
-      const menuContainer = document.getElementById('data-menu-container');
-      if (menuContainer && !menuContainer.contains(e.target)) closeDataMenu();
+      const menu = document.getElementById('data-menu-container');
+      if (menu && !menu.contains(e.target)) closeDataMenu();
 
-      const target = e.target.closest('[data-action]');
-      if (!target) return;
-      const action = target.dataset.action;
+      const btn = e.target.closest('[data-action]');
+      if (!btn) return;
+      const action = btn.dataset.action;
 
       if (action === 'toggle-node') {
-        const key = target.dataset.key;
+        const key = btn.dataset.key;
         if (expandedNodes.has(key)) expandedNodes.delete(key);
         else expandedNodes.add(key);
         refreshDashboard();
       } else if (action === 'edit-receipt') {
-        startEditReceipt(target.dataset.id);
+        startEditReceipt(btn.dataset.id);
       } else if (action === 'delete-receipt') {
-        deleteReceipt(target.dataset.id);
+        await deleteReceipt(btn.dataset.id);
       } else if (action === 'remove-row') {
-        removeItemRow(target.dataset.rowId);
+        removeItemRow(btn.dataset.rowId);
       } else if (action === 'select-master-major') {
-        selectedMasterMajorId = target.dataset.id;
+        selectedMasterMajorId = btn.dataset.id;
         const maj = appState.categories.find((c) => c.id === selectedMasterMajorId);
         selectedMasterMediumId = maj?.mediums[0]?.id || '';
         renderMasterCategories();
       } else if (action === 'select-master-medium') {
-        selectedMasterMediumId = target.dataset.id;
+        selectedMasterMediumId = btn.dataset.id;
         renderMasterCategories();
       } else if (action === 'rename-major') {
-        const maj = appState.categories.find((c) => c.id === target.dataset.id);
-        if (!maj) return;
-        const next = await showPrompt('大分類の名称変更', maj.name);
-        if (next) {
-          maj.name = sanitizeText(next, 50, maj.name);
-          saveAppState();
-          renderMasterCategories();
-        }
+        await renameCategoryNode('major', btn.dataset.id);
       } else if (action === 'delete-major') {
-        if (appState.categories.length <= 1) {
-          showToast('大分類は最低1つ必要です', 'error');
-          return;
-        }
-        const ok = await showConfirm('大分類の削除', 'この大分類を削除しますか？');
-        if (!ok) return;
-        appState.categories = appState.categories.filter((c) => c.id !== target.dataset.id);
-        saveAppState();
-        renderMasterCategories();
+        await deleteCategoryNode('major', btn.dataset.id);
       } else if (action === 'rename-medium') {
-        const maj = appState.categories.find((c) => c.id === selectedMasterMajorId);
-        const med = maj?.mediums.find((m) => m.id === target.dataset.id);
-        if (!med) return;
-        const next = await showPrompt('中分類の名称変更', med.name);
-        if (next) {
-          med.name = sanitizeText(next, 50, med.name);
-          saveAppState();
-          renderMasterCategories();
-        }
+        await renameCategoryNode('medium', btn.dataset.id);
       } else if (action === 'delete-medium') {
-        const maj = appState.categories.find((c) => c.id === selectedMasterMajorId);
-        if (!maj || maj.mediums.length <= 1) {
-          showToast('中分類は最低1つ必要です', 'error');
-          return;
-        }
-        const ok = await showConfirm('中分類の削除', 'この中分類を削除しますか？');
-        if (!ok) return;
-        maj.mediums = maj.mediums.filter((m) => m.id !== target.dataset.id);
-        saveAppState();
-        renderMasterCategories();
+        await deleteCategoryNode('medium', btn.dataset.id);
       } else if (action === 'rename-minor') {
-        const maj = appState.categories.find((c) => c.id === selectedMasterMajorId);
-        const med = maj?.mediums.find((m) => m.id === selectedMasterMediumId);
-        const min = med?.minors.find((n) => n.id === target.dataset.id);
-        if (!min) return;
-        const next = await showPrompt('小分類の名称変更', min.name);
-        if (next) {
-          min.name = sanitizeText(next, 50, min.name);
-          saveAppState();
-          renderMasterCategories();
-        }
+        await renameCategoryNode('minor', btn.dataset.id);
       } else if (action === 'delete-minor') {
-        const maj = appState.categories.find((c) => c.id === selectedMasterMajorId);
-        const med = maj?.mediums.find((m) => m.id === selectedMasterMediumId);
-        if (!med || med.minors.length <= 1) {
-          showToast('小分類は最低1つ必要です', 'error');
-          return;
-        }
-        med.minors = med.minors.filter((n) => n.id !== target.dataset.id);
-        saveAppState();
-        renderMasterCategories();
+        await deleteCategoryNode('minor', btn.dataset.id);
       } else if (action === 'rename-store') {
-        const idx = Number(target.dataset.idx);
+        const idx = Number(btn.dataset.idx);
         const cur = appState.stores[idx];
         if (!cur) return;
         const next = await showPrompt('購入先名の変更', cur);
-        if (next) {
-          appState.stores[idx] = sanitizeText(next, 80, cur);
+        if (next && next !== cur) {
+          const clean = sanitizeText(next, 60, cur);
+          const ok = await showConfirm('購入先の変更', `購入先「${cur}」を「${clean}」に変更しますか？`);
+          if (!ok) return;
+          appState.stores[idx] = clean;
           saveAppState();
           syncFormMasterOptions();
           renderMasterStores();
+          showToast('購入先名を変更しました');
         }
       } else if (action === 'delete-store') {
-        appState.stores.splice(Number(target.dataset.idx), 1);
+        const idx = Number(btn.dataset.idx);
+        const target = appState.stores[idx];
+        const ok = await showConfirm('購入先の削除', `購入先「${target || ''}」を削除しますか？`);
+        if (!ok) return;
+        appState.stores.splice(idx, 1);
         saveAppState();
         syncFormMasterOptions();
         renderMasterStores();
+        showToast('購入先を削除しました');
       } else if (action === 'rename-payment') {
-        const idx = Number(target.dataset.idx);
+        const idx = Number(btn.dataset.idx);
         const cur = appState.payments[idx];
         if (!cur) return;
-        const next = await showPrompt('支払方法名の変更', cur);
-        if (next) {
-          appState.payments[idx] = sanitizeText(next, 60, cur);
+        const next = await showPrompt('支払方法の変更', cur);
+        if (next && next !== cur) {
+          const clean = sanitizeText(next, 50, cur);
+          const ok = await showConfirm('支払方法の変更', `支払方法「${cur}」を「${clean}」に変更しますか？`);
+          if (!ok) return;
+          appState.payments[idx] = clean;
           saveAppState();
           syncFormMasterOptions();
           renderMasterPayments();
+          showToast('支払方法名を変更しました');
         }
       } else if (action === 'delete-payment') {
+        const idx = Number(btn.dataset.idx);
         if (appState.payments.length <= 1) {
           showToast('支払方法は最低1つ必要です', 'error');
           return;
         }
-        appState.payments.splice(Number(target.dataset.idx), 1);
+        const target = appState.payments[idx];
+        const ok = await showConfirm('支払方法の削除', `支払方法「${target || ''}」を削除しますか？`);
+        if (!ok) return;
+        appState.payments.splice(idx, 1);
         saveAppState();
         syncFormMasterOptions();
         renderMasterPayments();
+        showToast('支払方法を削除しました');
       }
     });
 
-    document.addEventListener('DOMContentLoaded', () => {
-      loadIconConfig();
-      const initialIconUrl = currentIconConfig.customDataUrl || generatePresetIconDataUrl(currentIconConfig.bg, currentIconConfig.emoji);
-      applyAppIcon(initialIconUrl);
-
+    window.addEventListener('DOMContentLoaded', () => {
+      applyAppIconToDocument();
       document.getElementById('current-month-picker').value = currentMonth;
-      if (appState.categories[0]) expandedNodes.add(`maj:${appState.categories[0].id}`);
+      if (appState.categories.length > 0) {
+        expandedNodes.add(`maj:${appState.categories[0].id}`);
+      }
       syncFormMasterOptions();
       resetReceiptForm();
       refreshDashboard();
