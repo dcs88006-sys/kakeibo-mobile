@@ -2128,7 +2128,7 @@
 
       for (const modelName of models) {
         if (onModelAttempt) onModelAttempt(modelName);
-        const endpoint = `https://googleapis.com{encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
         const controller = new AbortController();
         const timerId = setTimeout(() => controller.abort(), timeoutMs);
@@ -2166,8 +2166,8 @@
           } else if (err.message && err.message.includes('API key not valid')) {
             throw err;
           } else {
-            const hint = isFileProtocol ? '（※HTMLをfile://で直接開いているためブラウザが通信を制限している可能性があります）' : '';
-            lastErrorMsg = `${err.message || '通信エラー'} ${hint}`.trim();
+            const hint = isFileProtocol ? '（※HTMLをfile://で直接開いているためブラウザが通信を制限している可能性があります。Live Server等をお使いください）' : '';
+            lastErrorMsg = `[${modelName}] ${err.name || 'Error'}: ${err.message || 'Failed to fetch'} ${hint}`.trim();
           }
         }
       }
