@@ -547,8 +547,7 @@
           <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite（最安・無料枠の上限が広い）</option>
           <option value="gemini-3.5-flash">gemini-3.5-flash（高精度・複雑なレシート向け）</option>
           <option value="custom">カスタムモデル名を直接入力...</option>
-        </select>
-        <input type="text" id="gemini-custom-model-input" placeholder="例: gemini-3.8-flash" class="hidden w-full px-3 py-2 text-xs border border-slate-300 rounded-xl font-mono">
+        </select>          <input type="text" id="gemini-custom-model-input" placeholder="例: gemini-3.8-flash" class="hidden w-full px-3 py-2 text-xs border border-slate-300 rounded-xl font-mono">
         </div>
         <div id="ai-test-result-box" class="hidden rounded-xl p-2.5 text-[11px]"></div>
         <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
@@ -654,7 +653,7 @@
     const FALLBACK_MODELS = [
       'gemini-3.1-flash-lite',
       'gemini-3.5-flash'
-    ];
+     ];
     const ICON_STORAGE_KEY = 'smart_kakeibo_custom_icon_v1';
     const MAX_STRING_LEN = 120;
     const MAX_MEMO_LEN = 500;
@@ -2174,81 +2173,7 @@
       }
       throw new Error(lastErrorMsg || '利用可能なGeminiモデルに接続できませんでした');
     }
-      const models = getModelsToTry();
-      let lastErrorMsg = '';
-      const isFileProtocol = window.location.protocol === 'file:';
 
-      for (const modelName of models) {
-        if (onModelAttempt) onModelAttempt(modelName);
-        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-
-        const bodiesToTry = [];
-        const useHighAccuracy = Boolean(document.getElementById('gemini-high-accuracy-mode')?.checked);
-        if (requestBody.generationConfig) {
-          if (!useHighAccuracy) {
-            bodiesToTry.push({
-              ...requestBody,
-              generationConfig: {
-                ...requestBody.generationConfig,
-                thinkingConfig: { thinkingBudget: 0 }
-              }
-            });
-          } else {
-            bodiesToTry.push({
-              ...requestBody,
-              generationConfig: {
-                ...requestBody.generationConfig,
-                thinkingConfig: { thinkingBudget: 512 }
-              }
-            });
-          }
-        }
-        bodiesToTry.push(requestBody);
-
-        for (let attemptIdx = 0; attemptIdx < bodiesToTry.length; attemptIdx++) {
-          const currentBody = bodiesToTry[attemptIdx];
-          const controller = new AbortController();
-          const timerId = setTimeout(() => controller.abort(), timeoutMs);
-          try {
-            const response = await fetch(endpoint, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(currentBody),
-              signal: controller.signal
-            });
-            clearTimeout(timerId);
-            if (response.ok) {
-              const data = await response.json();
-              return { data, modelUsed: modelName };
-            }
-            const errJson = await response.json().catch(() => ({}));
-            const apiMsg = errJson?.error?.message || `HTTP ${response.status}`;
-            lastErrorMsg = `[${modelName}] HTTP ${response.status}: ${apiMsg}`;
-
-            if (response.status === 400 && apiMsg.toLowerCase().includes('api key not valid')) {
-              throw new Error(lastErrorMsg);
-            }
-            if (attemptIdx === 0 && bodiesToTry.length > 1 && apiMsg.toLowerCase().includes('thinking')) {
-              continue;
-            }
-            break;
-          } catch (err) {
-            clearTimeout(timerId);
-            if (err.name === 'AbortError') {
-              lastErrorMsg = `[${modelName}] タイムアウト（${Math.round(timeoutMs / 1000)}秒経過）`;
-              break;
-            } else if (err.message && err.message.includes('API key not valid')) {
-              throw err;
-            } else {
-              const hint = isFileProtocol ? '（※HTMLをfile://で直接開いているためブラウザが通信を制限している可能性があります）' : '';
-              lastErrorMsg = `${err.message || '通信エラー'} ${hint}`.trim();
-              break;
-            }
-          }
-        }
-      }
-      throw new Error(lastErrorMsg || '利用可能なGeminiモデルに接続できませんでした');
-    
     async function testGeminiConnection() {
       const keyInput = document.getElementById('gemini-api-key-input');
       const apiKey = (keyInput?.value || getSavedGeminiApiKey()).trim();
@@ -2340,23 +2265,6 @@
 【分類ID一覧】
 ${categoryListText}`;
     }
-      const canvas = document.createElement('canvas');
-      const maxDim = 1500;
-      let w = imgElement.naturalWidth || imgElement.width || 800;
-      let h = imgElement.naturalHeight || imgElement.height || 1000;
-      if (w > maxDim || h > maxDim) {
-        const ratio = Math.min(maxDim / w, maxDim / h);
-        w = Math.round(w * ratio);
-        h = Math.round(h * ratio);
-      }
-      canvas.width = w;
-      canvas.height = h;
-      const ctx = canvas.getContext('2d');
-      ctx.filter = 'contrast(1.12) brightness(1.03)';
-      ctx.drawImage(imgElement, 0, 0, w, h);
-      ctx.filter = 'none';
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
-      return dataUrl.split(',')[1];
 
     function buildReceiptAnalysisPrompt(categoryListText) {
       return `添付レシート画像を注意深く読み取り、購入日・店舗名・支払方法・商品明細を抽出し、以下のJSON形式のみを出力してください（マークダウン装飾や説明文は一切不要）。
@@ -2543,7 +2451,7 @@ ${categoryListText}`;
       }
 
       const img = document.getElementById('receipt-preview-img');
-      if (!img.src) {
+      if (!img.src && !isTestModeApiKey(apiKey)) {
         showToast('先にレシート画像を撮影または選択してください', 'error');
         return;
       }
