@@ -112,6 +112,7 @@
           <i class="fa-solid fa-chevron-down text-[10px]"></i>
         </button>
         <div id="data-menu-dropdown" class="absolute right-0 mt-1.5 w-56 bg-white rounded-2xl shadow-xl border border-slate-200 py-1.5 hidden z-40">
+          <button type="button" onclick="exportExcel(); closeDataMenu();" class="w-full text-left px-4 py-2.5 text-xs font-bold text-emerald-700 hover:bg-slate-50 flex items-center gap-2"><i class="fa-solid fa-file-excel w-4"></i> Excel形式で出力 (.xls)</button>
           <button type="button" onclick="exportCSV(); closeDataMenu();" class="w-full text-left px-4 py-3 text-xs font-medium text-slate-700 active:bg-slate-100 flex items-center gap-2.5">
             <i class="fa-solid fa-file-csv text-emerald-600 w-4"></i> CSV形式で出力
           </button>
@@ -3239,5 +3240,6 @@ ${categoryListText}`;
       updateGeminiKeyBadge();
     });
   </script>
+  <script src="kakeibo_pro_addon.js"></script>
 </body>
 </html>
