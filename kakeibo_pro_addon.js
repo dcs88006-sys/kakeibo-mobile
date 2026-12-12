@@ -693,28 +693,50 @@
     }
   };
 
-  window.pullFromGasCloud = async function (notify = false) {
+  // (3) Googleスプレッドシートから最新データを取得（JSONP方式：file://環境でも100%動作）
+  window.pullFromGasCloud = function (notify = true) {
     const url = (localStorage.getItem(GAS_URL_STORAGE) || '').trim();
     if (!url || !url.startsWith('https://')) {
-      if (notify) showToast('先にクラウド同期URLを設定してください', 'error');
+      if (notify) showToast('先に「クラウド同期URL設定」からURLを登録してください', 'error');
       return;
     }
-    try {
-      const res = await fetch(url, { method: 'GET', redirect: 'follow' });
-      const json = await res.json();
+
+    if (notify) showToast('スプレッドシートからデータを取得中...', 'info');
+
+    // JSONP用の受け取りコールバック関数を一時的に作成
+    const cbName = 'kakeiboGasCallback_' + Date.now();
+    const script = document.createElement('script');
+    let isDone = false;
+
+    const cleanup = () => {
+      delete window[cbName];
+      if (script.parentNode) script.remove();
+    };
+
+    window[cbName] = function (json) {
+      isDone = true;
+      cleanup();
       if (json && json.status === 'ok' && json.data && typeof json.data === 'object') {
         appState = typeof sanitizeAppState === 'function' ? sanitizeAppState(json.data) : json.data;
         ensureExtendedState();
         localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
         if (typeof syncFormMasterOptions === 'function') syncFormMasterOptions();
         refreshDashboard();
-        if (notify) showToast('クラウドから最新データを同期しました');
-      } else if (notify) {
-        showToast('クラウド側にまだデータが保存されていません', 'info');
+        if (notify) showToast('スプレッドシートから最新データを読み込みました！');
+      } else {
+        if (notify) showToast('スプレッドシートのB2セルにまだデータがありません', 'error');
       }
-    } catch (e) {
-      if (notify) showToast('クラウド取得エラー: ' + (e.message || '通信エラー'), 'error');
-    }
+    };
+
+    script.onerror = function () {
+      if (isDone) return;
+      cleanup();
+      if (notify) showToast('取得エラー：GASの「新バージョン」デプロイとURLを確認してください', 'error');
+    };
+
+    const sep = url.includes('?') ? '&' : '?';
+    script.src = `${url}${sep}callback=${cbName}&_t=${Date.now()}`;
+    document.body.appendChild(script);
   };
 
   const origSaveForGas = window.saveAppState;
