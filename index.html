@@ -359,6 +359,11 @@
               <button type="button" onclick="captureReceiptPhoto()" class="flex-1 py-2.5 px-4 rounded-xl bg-emerald-500 active:bg-emerald-600 text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5">
                 <i class="fa-solid fa-camera"></i>
                 <span>シャッターを切る（撮影する）</span>
+              </button>
+            </div>
+          </div>
+          <canvas id="camera-capture-canvas" class="hidden"></canvas>
+
           <!-- 撮影済み静止画プレビュー -->
           <div id="receipt-preview-wrapper" class="hidden space-y-2 pt-1">
             <div class="relative max-h-52 overflow-auto rounded-xl border border-slate-200 bg-slate-900/5">
