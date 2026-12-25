@@ -295,19 +295,21 @@
         </div>
       </div>
 
-      <div class="flex items-center justify-between px-1">
-        <div class="flex items-center gap-2">
+      <div class="px-1 space-y-1.5">
+        <div class="flex items-center justify-between">
           <span class="text-xs font-bold text-slate-600">購入レシート一覧</span>
+          <div class="flex items-center gap-1">
+            <button type="button" onclick="expandAllReceipts(true)" class="px-2 py-1 text-[11px] font-medium text-slate-600 bg-white border border-slate-200 rounded-lg active:bg-slate-100">
+              全展開
+            </button>
+            <button type="button" onclick="expandAllReceipts(false)" class="px-2 py-1 text-[11px] font-medium text-slate-600 bg-white border border-slate-200 rounded-lg active:bg-slate-100">
+              閉じる
+            </button>
+          </div>
+        </div>
+        <div class="flex items-center gap-2">
           <span id="history-count-badge" class="text-[11px] bg-brand-100 text-brand-700 font-bold px-2.5 py-0.5 rounded-full">0件</span>
           <span id="history-total-badge" class="text-[11px] bg-emerald-100 text-emerald-700 font-bold px-2.5 py-0.5 rounded-full">合計 ¥0</span>
-        </div>
-        <div class="flex items-center gap-1">
-          <button type="button" onclick="expandAllReceipts(true)" class="px-2 py-1 text-[11px] font-medium text-slate-600 bg-white border border-slate-200 rounded-lg active:bg-slate-100">
-            全展開
-          </button>
-          <button type="button" onclick="expandAllReceipts(false)" class="px-2 py-1 text-[11px] font-medium text-slate-600 bg-white border border-slate-200 rounded-lg active:bg-slate-100">
-            閉じる
-          </button>
         </div>
       </div>
 
